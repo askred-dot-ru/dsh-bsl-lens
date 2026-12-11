@@ -455,7 +455,9 @@ function register(id) {
         '.bslh-copy{display:inline-flex;align-items:center;height:22px;padding:0 8px;border:0;border-radius:4px;background:transparent;color:#3c3c3c;cursor:pointer;font:inherit}',
         '.bslh-copy:hover{background:#e4e4e4;color:#000000}',
         '.bslh-copy:focus-visible{outline:1px solid #0b6bcb;outline-offset:1px}',
-        '.bslh-scroll{flex:auto;min-width:0;min-height:0;overflow:auto;background:#ffffff}',
+        // DSH reveals file links with scrollport.scrollTop = row.offsetTop.
+        // Keep every line's offsetParent on this scrollport, not on a routine.
+        '.bslh-scroll{position:relative;flex:auto;min-width:0;min-height:0;overflow:auto;overflow-anchor:none;background:#ffffff}',
         // The application theme may carry its own ::selection colours; on a white page they can
         // render dark-on-dark, so this pane pins the light pair.
         '.bslh-root ::selection{background:#b5d7fd;color:#000000}',
@@ -471,7 +473,7 @@ function register(id) {
         // A routine block carries no frame of its own: it is structure plus the
         // "you are here" accent after a jump. The visible frame belongs to a
         // *reference* to another routine inside the code.
-        '.bslh-routine{position:relative;margin:3px 0;border-radius:3px}',
+        '.bslh-routine{margin:3px 0;border-radius:3px}',
         '.bslh-routine[data-current=true]{box-shadow:inset 3px 0 0 #0b6bcb;background:#f7fafd}',
         '.bslh-ref{border-radius:3px;background:#dcebfc;outline:1px solid #8fb7e4;outline-offset:1px;cursor:pointer}',
         '.bslh-ref:hover{background:#cbe2fb;outline-color:#4f8fd6}',
@@ -2062,7 +2064,14 @@ function register(id) {
        * @param props - document preview body props.
        * @returns the line-numbered, highlighted source view.
        */
-      function BslBody({ content, wrap, scrollportRef, t }) {
+      const handledTabLinks = new WeakMap();
+
+      function BslBody({ content, wrap, scrollportRef, t, useTabInfo }) {
+        const tab = useTabInfo?.().tab;
+        const linkLine = tab?.navigation.params?.line;
+        const linkRevision = tab?.navigation.revision;
+        const tabVisible = tab?.visible;
+        const tabSignal = tab?.signal;
         const text = content !== undefined && content !== null && content.kind === 'text' ? content.text : '';
         // The owner feeds a large file in chunks; `eof` says whether the tail is in.
         const loadedAll = content === undefined || content === null || content.eof !== false;
@@ -2167,6 +2176,25 @@ function register(id) {
             targetTimer.current = null;
           }, 2200);
         }, []);
+
+        // The owner handles paging. Once the target row is mounted, make sure
+        // the navigation actually landed in Lens's inner viewport. Wait a frame
+        // so the owner's own scroll/restore effects have run first.
+        const linkReady = Number.isSafeInteger(linkLine) && linkLine > 0 && linkLine <= lines.length;
+        React.useEffect(() => {
+          if (!linkReady || !tabVisible || !tabSignal || linkRevision === undefined
+              || handledTabLinks.get(tabSignal) === linkRevision) return;
+          const frame = window.requestAnimationFrame(() => {
+            const node = scroller.current;
+            const row = node?.querySelector(`[data-textpreview-line="${linkLine}"]`);
+            if (!row || node.clientHeight === 0) return;
+            handledTabLinks.set(tabSignal, linkRevision);
+            // Visibility is not enough: a target near the bottom can be
+            // visible at scrollTop=0 and still need to move toward the top.
+            reveal(linkLine);
+          });
+          return () => window.cancelAnimationFrame(frame);
+        }, [linkLine, linkRevision, linkReady, tabVisible, reveal]);
 
         const visible = React.useMemo(() => sortedSymbols(symbols, byName), [symbols, byName]);
 
@@ -3142,6 +3170,8 @@ function register(id) {
             extensions: EXTENSIONS,
             title: () => t('title'),
             loading: 'text-pages',
+            // Opt in to DSH's file-link jumps using our source-line anchors.
+            sourceLines: true,
             wrap: true,
           }), 'bsl-lens: preview metadata');
 

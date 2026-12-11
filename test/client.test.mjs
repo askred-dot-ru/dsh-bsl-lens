@@ -1760,6 +1760,7 @@ test('apply registers a preview implementation and its keyed body', () => {
   const [definition] = seen.previews;
   assert.deepEqual(definition.extensions, ['bsl', '1c']);
   assert.equal(definition.loading, 'text-pages');
+  assert.equal(definition.sourceLines, true, 'DSH must enable file-link jumps to BSL source lines');
   assert.equal(definition.wrap, true);
   assert.equal(definition.priority, undefined, 'the extension band outranks builtin renderers');
   assert.equal(definition.title(), 'title');
@@ -1769,6 +1770,86 @@ test('apply registers a preview implementation and its keyed body', () => {
   assert.equal(body.registration.spec.key, definition.id);
   assert.equal(body.registration.spec.locale, 'bslHighlight');
   assert.equal(typeof body.registration.component, 'function');
+});
+
+test('file-link navigation lands in the Lens viewport once per tab revision', () => {
+  let Body;
+  bundle.apply({
+    effect: (fn) => fn(),
+    locale: { register: () => {}, bind: () => (key) => key },
+    documentPreviews: { register: () => {} },
+    slots: { inject: (_name, fn) => fn(), register: (_spec, component) => { Body = component; } },
+  });
+  const previousWindow = globalThis.window;
+  const frames = new Map();
+  let nextFrame = 0;
+  globalThis.window = {
+    requestAnimationFrame: (fn) => { frames.set(++nextFrame, fn); return nextFrame; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  hookHost = createHookHost();
+  try {
+    const signal = new AbortController().signal;
+    let navigation = { revision: 1, params: { line: 1957 } };
+    let loaded = 500;
+    const row = (line) => ({
+      getBoundingClientRect: () => ({ top: 100 + (line - 1) * 20 - viewport.scrollTop }),
+      setAttribute: () => {}, removeAttribute: () => {},
+    });
+    const viewport = {
+      scrollTop: 0, clientHeight: 200,
+      getBoundingClientRect: () => ({ top: 100 }),
+      querySelector: (selector) => {
+        const line = Number(/\d+/.exec(selector)?.[0]);
+        return line <= loaded ? row(line) : null;
+      },
+    };
+    function render() {
+      const tree = hookHost.render(() => Body({
+        content: { kind: 'text', text: Array(loaded).fill('Возврат;').join('\n'), eof: loaded === 2000 },
+        wrap: true, t: (key) => key,
+        useTabInfo: () => ({ tab: { navigation, signal, visible: true } }),
+      }));
+      tree.children.find((child) => child?.props?.className === 'bslh-scroll').props.ref(viewport);
+      for (const [id, fn] of frames) { frames.delete(id); fn(); }
+    }
+    render();
+    assert.equal(viewport.scrollTop, 0, 'wait for the owner to page in the target');
+    loaded = 2000;
+    render();
+    assert.equal(viewport.scrollTop, 39112, 'recover when the owner has not positioned the viewport');
+    viewport.scrollTop = 500;
+    hookHost.unmount();
+    hookHost = createHookHost();
+    render();
+    assert.equal(viewport.scrollTop, 500, 'remount must not replay old navigation');
+    navigation = { revision: 2, params: { line: 124 } };
+    render();
+    assert.equal(viewport.scrollTop, 2452, 'navigate again on the same tab');
+    navigation = { revision: 3 };
+    render();
+    assert.equal(viewport.scrollTop, 2452, 'opening without an anchor must not force a scroll');
+
+    // Reproduce the real 56-line file: line 37 is visible even at scrollTop=0,
+    // but can still be brought closer to the top by the remaining scroll range.
+    let actualScrollTop = 0;
+    loaded = 56;
+    viewport.clientHeight = 873;
+    viewport.scrollHeight = 1120;
+    Object.defineProperty(viewport, 'scrollTop', {
+      get: () => actualScrollTop,
+      set: (value) => { actualScrollTop = Math.min(247, value); },
+    });
+    navigation = { revision: 4, params: { line: 37 } };
+    render();
+    assert.equal(viewport.scrollTop, 247, 'a visible but unpositioned target still requires a jump');
+  } finally {
+    hookHost.unmount();
+    hookHost = null;
+    globalThis.window = previousWindow;
+  }
 });
 
 test('the body renders a code-preview pane the sidebar can size', () => {
